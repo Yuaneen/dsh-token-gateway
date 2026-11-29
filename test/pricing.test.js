@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { costOf, dayKey, formatMoney, formatTokens, isPeak, priceForModel } from '../src/pricing.js';
+import { BUILTIN_PRICES, costOf, dayKey, formatMoney, formatTokens, isPeak, priceForModel } from '../src/pricing.js';
 
 const ZONE = 'Asia/Shanghai';
+// Expected costs come from the table itself: a price sync must not break tests.
+const PRO = BUILTIN_PRICES['deepseek-v4-pro'];
 const PEAK = Date.parse('2026-11-16T10:00:00+08:00'); // Monday 10:00
 const OFF = Date.parse('2026-11-16T12:30:00+08:00'); // Monday lunch
 const WEEKEND = Date.parse('2026-11-14T10:00:00+08:00'); // Saturday
@@ -78,8 +80,8 @@ test('a partial override keeps the built-in cache rates', () => {
   const pro = priceForModel({ provider: 'deepseek-official', model: 'deepseek-v4-pro' }, custom, PEAK);
   assert.equal(pro.input, 2);
   assert.equal(pro.output, 3);
-  assert.equal(pro.cacheRead, 0.042, 'cached input must not fall back to the overridden input rate');
-  assert.equal(pro.cacheWrite, 1.25);
+  assert.equal(pro.cacheRead, PRO.cacheRead, 'cached input must not fall back to the overridden input rate');
+  assert.equal(pro.cacheWrite, PRO.cacheWrite);
 
   // A model with no built-in entry still gets the documented fallback: the
   // cache buckets use the override's input rate.
@@ -100,7 +102,8 @@ test('cost prices each disjoint bucket exactly once', () => {
     { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000, cacheWriteTokens: 1_000_000 },
     price,
   );
-  assert.equal(Number(cost.toFixed(6)), Number((1.25 + 3.75 + 0.042 + 1.25).toFixed(6)));
+  const expected = PRO.input + PRO.output + PRO.cacheRead + PRO.cacheWrite;
+  assert.equal(Number(cost.toFixed(6)), Number(expected.toFixed(6)));
 });
 
 test('formatting helpers', () => {

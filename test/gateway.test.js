@@ -4,8 +4,11 @@ import test from 'node:test';
 import { resolveConfig } from '../src/config.js';
 import { createGateway, formatStatus, formatUsage } from '../src/gateway.js';
 import { Ledger } from '../src/ledger.js';
+import { BUILTIN_PRICES } from '../src/pricing.js';
 
 const ZONE = 'Asia/Shanghai';
+// Derived from the price table so a sync does not break the assertions.
+const FLASH = BUILTIN_PRICES['deepseek-v4-flash'];
 const T = Date.parse('2026-11-16T10:00:00+08:00'); // Monday peak
 
 const usageChunk = {
@@ -217,8 +220,9 @@ test('degrade re-dispatches to the cheaper model and meters the degraded route',
 
   assert.equal(chunks.at(-1).type, 'finish');
   assert.deepEqual(seen, ['deepseek-v4-flash']);
-  // Flash prices, not Pro prices: 0.28 + 1.12 per 1M.
-  assert.equal(Number(ledger.totals('s1', T).session.toFixed(6)), Number((9 + 0.28 + 1.12).toFixed(6)));
+  // Flash prices, not Pro prices: one input token and one output token at peak.
+  const expected = 9 + FLASH.input + FLASH.output;
+  assert.equal(Number(ledger.totals('s1', T).session.toFixed(6)), Number(expected.toFixed(6)));
 });
 
 test('degrade guard prevents an admission loop', async () => {

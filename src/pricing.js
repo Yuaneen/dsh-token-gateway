@@ -12,10 +12,10 @@
 export const BUILTIN_PRICES = Object.freeze({
   'deepseek-chat': { input: 0.27, cacheRead: 0.027, cacheWrite: 0.27, output: 1.1 },
   'deepseek-reasoner': { input: 0.55, cacheRead: 0.055, cacheWrite: 0.55, output: 2.19 },
-  'deepseek-flash': { input: 0.28, cacheRead: 0.0056, cacheWrite: 0.28, output: 1.12 },
-  'deepseek-v4-flash': { input: 0.28, cacheRead: 0.0056, cacheWrite: 0.28, output: 1.12 },
-  'deepseek-v4-flash-vision-exp': { input: 0.28, cacheRead: 0.0056, cacheWrite: 0.28, output: 1.12 },
-  'deepseek-v4-pro': { input: 1.25, cacheRead: 0.042, cacheWrite: 1.25, output: 3.75 },
+  'deepseek-flash': { input: 0.2778, cacheRead: 0.0056, cacheWrite: 0.2778, output: 1.1111 },
+  'deepseek-v4-flash': { input: 0.2778, cacheRead: 0.0056, cacheWrite: 0.2778, output: 1.1111 },
+  'deepseek-v4-flash-vision-exp': { input: 0.2778, cacheRead: 0.0056, cacheWrite: 0.2778, output: 1.1111 },
+  'deepseek-v4-pro': { input: 1.25, cacheRead: 0.0417, cacheWrite: 1.25, output: 3.75 },
 });
 
 const WEEKDAY = { Sun: 7, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
