@@ -4,3 +4,7 @@ node_modules/
 .dsh-test/
 npm-debug.log*
 *.bak
+
+# Python bytecode from tools/sync-prices.py
+__pycache__/
+*.pyc
