@@ -47,11 +47,9 @@ function isLoopbackHost(host) {
   if (typeof host !== 'string' || host === '') return false;
   const name = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
   return name === 'localhost'
-    || name === '127.0.0.1'
     || name === '::1'
-    || name === '::ffff:127.0.0.1'
-    || name.startsWith('127.')
-    || name.startsWith('::ffff:127.');
+    || /^127(?:\.\d{1,3}){3}$/.test(name)
+    || /^::ffff:127(?:\.\d{1,3}){3}$/.test(name);
 }
 
 /** The unblock write accepts a JSON body only; this also defeats simple-form CSRF. */
