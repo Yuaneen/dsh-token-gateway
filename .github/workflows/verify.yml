@@ -1,0 +1,33 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The plugin claims to run anywhere DSH does, so the gate has to prove it on all
+# three platforms: path separators, CRLF handling and the packaging check all
+# differ between them.
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Dev dependencies are the type checker only; the plugin itself still ships
+      # with zero runtime dependencies.
+      - run: npm ci
+
+      - run: npm run verify

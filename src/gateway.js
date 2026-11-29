@@ -101,7 +101,9 @@ async function readJson(req, limit = 64 * 1024) {
  * @param {object} options
  * @param {object} options.config resolved config
  * @param {import('./ledger.js').Ledger} options.ledger
- * @param {{stream: Function}} [options.llm] DSH LLM service (needed only for degrade)
+ * @param {{stream: Function, providerRetryPolicy?: (provider: string) => ({mode?: string, retryableCodes?: string[]} | undefined)}} [options.llm]
+ *   DSH LLM service. `stream` is needed for degrade; `providerRetryPolicy` decides
+ *   whether a block should end the step instead of returning a retryable finish.
  * @param {{info: Function, warn: Function}} [options.logger]
  * @param {() => number} [options.now]
  * @param {{markDirty: Function}} [options.persist]

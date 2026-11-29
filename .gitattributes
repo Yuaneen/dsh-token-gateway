@@ -1,0 +1,16 @@
+# Normalise nothing by force: let `text=auto` decide, so a Windows checkout keeps
+# its CRLF and a Linux CI job keeps LF. The repository content is LF either way.
+* text=auto
+
+# Shell scripts must stay LF even on Windows, or bash reports "bad interpreter"
+# and every line fails with `\r: command not found`.
+*.sh text eol=lf
+
+# Binary artwork: never diff, never convert.
+*.png binary
+*.jpg binary
+*.webp binary
+*.woff2 binary
+
+# Generated or tool-owned files.
+package-lock.json text eol=lf linguist-generated

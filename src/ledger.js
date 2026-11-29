@@ -127,13 +127,15 @@ export class Ledger {
     const hour = hourKey(at, this.timeZone);
     const modelKey = `${provider}/${model}`;
 
-    for (const [map, key] of [
+    /** @type {Array<[Map<string, ReturnType<typeof emptyBucket>>, string]>} */
+    const targets = [
       [this.sessions, session],
       [this.days, day],
       [this.months, month],
       [this.models, modelKey],
       [this.hours, hour],
-    ]) {
+    ];
+    for (const [map, key] of targets) {
       const bucket = map.get(key) ?? emptyBucket();
       addUsage(bucket, usage, costUsd);
       map.set(key, bucket);
@@ -264,8 +266,12 @@ export class Ledger {
     return `${scope}:${period}`;
   }
 
-  /** The override values policy.js expects, resolved for one session at `at`. */
+  /**
+   * The override values policy.js expects, resolved for one session at `at`.
+   * @returns {Record<string, number>}
+   */
   getOverrides(sessionId, at = Date.now()) {
+    /** @type {Record<string, number>} */
     const out = {};
     for (const scope of ['session', 'daily', 'monthly']) {
       const value = this.overrides.get(this.overrideKey(scope, sessionId, at));
@@ -274,8 +280,12 @@ export class Ledger {
     return out;
   }
 
-  /** Token watermarks for the same scopes (see `tokenTotals`). */
+  /**
+   * Token watermarks for the same scopes (see `tokenTotals`).
+   * @returns {Record<string, number>}
+   */
   getTokenOverrides(sessionId, at = Date.now()) {
+    /** @type {Record<string, number>} */
     const out = {};
     for (const scope of ['session', 'daily', 'monthly']) {
       const value = this.tokenOverrides.get(this.overrideKey(scope, sessionId, at));

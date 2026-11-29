@@ -37,6 +37,7 @@ export function blockedStream(message, code = 'BUDGET_BLOCKED') {
  */
 export function blockedFailure(message, code = 'BUDGET_BLOCKED') {
   return (async function* blocked() {
+    /** @type {Error & {code?: string}} */
     const error = new Error(message);
     error.name = 'BudgetBlockedError';
     error.code = code;
