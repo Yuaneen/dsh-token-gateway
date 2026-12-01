@@ -31,10 +31,46 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1
  */
 export const BOOTSTRAP_PATH = '/_dsh-token-gateway/config';
 
+/**
+ * `127.0.0.0/8` as a dotted quad. Anchored on purpose: a prefix test would also
+ * accept `127.0.0.1.attacker.com`, which is exactly the name a DNS-rebinding
+ * page would use to reach the loopback interface under its own Host.
+ */
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+/** @param {string} text lowercased, no port, no brackets */
+function isLoopbackV4(text) {
+  const match = IPV4.exec(text);
+  if (match === null) return false;
+  const octets = match.slice(1).map(Number);
+  return octets[0] === 127 && octets.every((octet) => octet <= 255);
+}
+
+/** `::ffff:127.0.0.1` -> `127.0.0.1`; anything else -> null. */
+function mappedV4(text) {
+  const lower = text.toLowerCase();
+  return lower.startsWith('::ffff:') ? lower.slice('::ffff:'.length) : null;
+}
+
 function isLoopback(address) {
-  if (typeof address !== 'string') return false;
+  if (typeof address !== 'string' || address === '') return false;
   if (LOOPBACK.has(address)) return true;
-  return address.startsWith('127.') || address.startsWith('::ffff:127.');
+  const text = address.replace(/^\[|\]$/g, '');
+  return isLoopbackV4(mappedV4(text) ?? text);
+}
+
+/**
+ * The Host header without its port, lowercased. Bracketed IPv6 keeps its
+ * brackets until the port is gone, so `[::1]:60978` does not lose its address.
+ * @param {string} host
+ */
+function hostName(host) {
+  const value = host.trim();
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(value);
+  if (bracketed !== null) return bracketed[1].toLowerCase();
+  const withPort = /^([^:]+):\d+$/.exec(value);
+  if (withPort !== null) return withPort[1].toLowerCase();
+  return value.toLowerCase();
 }
 
 /**
@@ -45,13 +81,9 @@ function isLoopback(address) {
  */
 function isLoopbackHost(host) {
   if (typeof host !== 'string' || host === '') return false;
-  const name = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
-  return name === 'localhost'
-    || name === '127.0.0.1'
-    || name === '::1'
-    || name === '::ffff:127.0.0.1'
-    || name.startsWith('127.')
-    || name.startsWith('::ffff:127.');
+  const name = hostName(host);
+  if (name === 'localhost' || name === '::1') return true;
+  return isLoopbackV4(mappedV4(name) ?? name);
 }
 
 /** The unblock write accepts a JSON body only; this also defeats simple-form CSRF. */

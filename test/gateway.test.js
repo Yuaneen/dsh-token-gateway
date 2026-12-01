@@ -323,12 +323,12 @@ function mockResponse() {
   return { out, writeHead(status) { out.status = status; }, end(body) { out.body = String(body ?? ''); } };
 }
 
-function mockRequest(url, method = 'GET') {
+function mockRequest(url, method = 'GET', overrides = {}) {
   return {
     method,
     url,
-    headers: { host: '127.0.0.1:3080' },
-    socket: { remoteAddress: '127.0.0.1' },
+    headers: { host: '127.0.0.1:3080', ...(overrides.headers ?? {}) },
+    socket: { remoteAddress: overrides.remoteAddress ?? '127.0.0.1' },
   };
 }
 
@@ -337,6 +337,38 @@ async function get(gateway, url) {
   await gateway.handleHttp(mockRequest(url), res);
   return { status: res.out.status, body: JSON.parse(res.out.body) };
 }
+
+async function request(gateway, url, overrides) {
+  const res = mockResponse();
+  await gateway.handleHttp(mockRequest(url, 'GET', overrides), res);
+  return { status: res.out.status, body: JSON.parse(res.out.body) };
+}
+
+test('a Host that only starts with 127. is not loopback', async () => {
+  const ledger = new Ledger({ timeZone: ZONE });
+  const gateway = createGateway({ config: config(), ledger, now: () => T });
+
+  // DNS rebinding: the page owns a name beginning with "127." and points it at
+  // the loopback address, so the peer check passes and only the Host check can
+  // stop it. A prefix test would let this through.
+  for (const host of ['127.0.0.1.attacker.com', '127.evil.com', '1270.0.0.1', '127.0.0.1:3080.evil.com']) {
+    const { status } = await request(gateway, '/token-gateway/v1/status', { headers: { host } });
+    assert.equal(status, 401, `Host ${host} must be rejected`);
+  }
+
+  // The legitimate spellings must keep working.
+  for (const host of ['127.0.0.1:3080', '[::1]:3080', 'localhost:3080', '127.0.0.2', '::1']) {
+    const { status } = await request(gateway, '/token-gateway/v1/status', { headers: { host } });
+    assert.equal(status, 200, `Host ${host} must be accepted`);
+  }
+});
+
+test('a non-loopback peer is rejected even with a loopback Host', async () => {
+  const ledger = new Ledger({ timeZone: ZONE });
+  const gateway = createGateway({ config: config(), ledger, now: () => T });
+  const { status } = await request(gateway, '/token-gateway/v1/status', { remoteAddress: '10.0.0.5' });
+  assert.equal(status, 401);
+});
 
 test('the stats route serves token totals, cache rate and the series', async () => {
   const ledger = new Ledger({ timeZone: ZONE });
