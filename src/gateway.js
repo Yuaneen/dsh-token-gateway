@@ -31,6 +31,19 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1
  */
 export const BOOTSTRAP_PATH = '/_dsh-token-gateway/config';
 
+/** How long one Schedule catalog read is reused for task attribution. */
+const TASK_MAP_TTL_MS = 30_000;
+
+/** Worse action wins when one call is judged by both a task and a global cap. */
+const ACTION_RANK = { allow: 0, warn: 1, degrade: 2, block: 3 };
+
+function worseOf(global, scoped) {
+  if (scoped === null || scoped === undefined) return global;
+  const rank = (decision) => ACTION_RANK[decision.action] ?? 0;
+  if (rank(scoped) !== rank(global)) return rank(scoped) > rank(global) ? scoped : global;
+  return (scoped.ratio ?? 0) > (global.ratio ?? 0) ? scoped : global;
+}
+
 /**
  * `127.0.0.0/8` as a dotted quad. Anchored on purpose: a prefix test would also
  * accept `127.0.0.1.attacker.com`, which is exactly the name a DNS-rebinding
@@ -139,18 +152,26 @@ async function readJson(req, limit = 64 * 1024) {
  * @param {{info: Function, warn: Function}} [options.logger]
  * @param {() => number} [options.now]
  * @param {{markDirty: Function}} [options.persist]
+ * @param {() => Promise<Map<string, string>>} [options.resolveTasks]
+ *   Session id -> Schedule task id, read from the host's Schedule service.
+ *   Absent (or rejecting) means no call carries a task, and every call is
+ *   judged by the global scopes only.
  */
-export function createGateway({ config, ledger, llm, logger, now = () => Date.now(), persist }) {
+export function createGateway({ config, ledger, llm, logger, now = () => Date.now(), persist, resolveTasks }) {
   const state = {
     /** Fallback attribution for calls that do not carry a sessionId. */
     lastSessionId: null,
     /** scope -> last warning timestamp */
     warnedAt: new Map(),
+    /** Last resolved task map and when it was read. */
+    taskMap: { at: Number.NEGATIVE_INFINITY, map: new Map() },
   };
   /** Requests we already re-dispatched for degradation: skip admission, still meter. */
   const rewritten = new WeakSet();
   /** Models we already warned about as unpriced (avoid log spam). */
   const unpriced = new Set();
+  /** One in-flight catalog read shared by every call in the same window. */
+  let taskRefresh;
 
   const log = {
     info: logger?.info?.bind(logger) ?? (() => {}),
@@ -162,8 +183,57 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
     return state.lastSessionId ?? '__global__';
   }
 
-  function decide(options, sessionId, at) {
-    return evaluateBudget({
+  /**
+   * Resolve one Session to the Schedule task that owns it, if any.
+   * The catalog read is shared by every call in the window; a failed read keeps
+   * the previous map instead of un-capping tasks that were capped a moment ago.
+   * @param {string} sessionId
+   * @returns {Promise<string|null>}
+   */
+  async function taskIdOf(sessionId) {
+    if (resolveTasks === undefined) return null;
+    const at = now();
+    if (at - state.taskMap.at > TASK_MAP_TTL_MS) {
+      taskRefresh ??= refreshTasks(at).finally(() => {
+        taskRefresh = undefined;
+      });
+      await taskRefresh;
+    }
+    return state.taskMap.map.get(String(sessionId)) ?? null;
+  }
+
+  /**
+   * Read the Session -> task map once. A failure stamps the attempt so a broken
+   * Schedule service cannot be retried on every single model call.
+   * @param {number} at
+   */
+  async function refreshTasks(at) {
+    try {
+      const resolved = await resolveTasks();
+      state.taskMap = { at, map: resolved instanceof Map ? resolved : new Map(Object.entries(resolved ?? {})) };
+    } catch (error) {
+      state.taskMap = { at, map: state.taskMap.map };
+      log.warn(`schedule task lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * The task cached by the last admission pass, without touching the Schedule
+   * service. The command and the snapshot are synchronous surfaces; by the time
+   * anyone types `/gateway` this Session has already passed admission.
+   * @param {string} sessionId
+   * @returns {string|null}
+   */
+  function peekTaskId(sessionId) {
+    return state.taskMap.map.get(String(sessionId)) ?? null;
+  }
+
+  /**
+   * The admission decision for one call: the worse of the global scopes and,
+   * when the Session belongs to a Schedule task, that task's own bucket.
+   */
+  function decide(options, sessionId, at, taskId) {
+    const global = evaluateBudget({
       totals: ledger.totals(sessionId, at),
       tokenTotals: ledger.tokenTotals(sessionId, at),
       budgets: config.budgets,
@@ -176,6 +246,24 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
       overrides: ledger.getOverrides(sessionId, at),
       tokenOverrides: ledger.getTokenOverrides(sessionId, at),
     });
+    if (taskId === null || taskId === undefined) return global;
+
+    // Reuse the same pure policy for the task bucket: a task is just another
+    // pair of scopes whose spend the ledger keeps separately.
+    const task = evaluateBudget({
+      totals: { session: 0, ...ledger.taskTotals(taskId, at) },
+      tokenTotals: { session: {}, daily: {}, monthly: {} },
+      budgets: { session: null, daily: config.taskBudgets.daily, monthly: config.taskBudgets.monthly },
+      tokenBudgets: {},
+      warnRatio: config.warnRatio,
+      overLimit: config.overLimit,
+      degradeAt: config.degradeAt,
+      degradation: config.degradation,
+      model: typeof options?.model === 'string' ? options.model : '',
+      overrides: {},
+      tokenOverrides: {},
+    });
+    return worseOf(global, { ...task, taskId, reason: `task ${taskId}: ${task.reason}` });
   }
 
   /** Cache-hit rate of the prompt side: cached input over all input. */
@@ -186,7 +274,7 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
     return { promptTokens, cacheHitRate: promptTokens === 0 ? null : cached / promptTokens };
   }
 
-  function recordUsage(options, usage, sessionId, at) {
+  function recordUsage(options, usage, sessionId, at, taskId) {
     const provider = typeof options?.provider === 'string' ? options.provider : 'unknown';
     const model = typeof options?.model === 'string' ? options.model : 'unknown';
     const price = priceForModel({ provider, model }, config.pricing, at);
@@ -195,7 +283,7 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
       unpriced.add(model);
       log.warn(`unpriced model "${provider}/${model}": usage is metered at 0 USD; add pricing.prices["${model}"]`);
     }
-    ledger.record({ sessionId, provider, model, usage, costUsd, at });
+    ledger.record({ sessionId, provider, model, usage, costUsd, at, taskId });
     persist?.markDirty();
     log.info(
       `metered ${provider}/${model} (${price.tier}): ${formatTokens(
@@ -241,39 +329,48 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
    * @param {() => AsyncIterable<object>} next
    * @returns {AsyncIterable<object>}
    */
-  function onLlmStream(options, next) {
+  async function* onLlmStream(options, next) {
     const at = now();
     const sessionId = sessionIdOf(options);
+    const taskId = await taskIdOf(sessionId);
 
     // A degraded request re-enters the waterfall. It was admitted once
     // already; only meter it (and never block it again, or we would loop).
     if (rewritten.has(options)) {
-      return meteredStream(next(), (usage) => recordUsage(options, usage, sessionId, at));
+      yield* meteredStream(next(), (usage) => recordUsage(options, usage, sessionId, at, taskId));
+      return;
     }
 
-    const decision = decide(options, sessionId, at);
+    const decision = decide(options, sessionId, at, taskId);
 
     if (decision.action === 'block') {
       log.warn(`blocked ${options.provider}/${options.model}: ${decision.reason}`);
-      const message = `Token Gateway blocked this request: ${decision.reason}. Lift it with "/gateway unblock ${decision.scope}".`;
-      return retriesBlocked(options.provider) ? blockedFailure(message) : blockedStream(message);
+      // A task cap is scoped to the task's billing period, not to a Session or a
+      // day the person can lift, so `/gateway unblock` is not offered for it.
+      const message = decision.taskId === undefined
+        ? `Token Gateway blocked this request: ${decision.reason}. Lift it with "/gateway unblock ${decision.scope}".`
+        : `Token Gateway blocked this request: ${decision.reason}. A per-task budget resets with its billing period and cannot be lifted with "/gateway unblock".`;
+      yield* retriesBlocked(options.provider) ? blockedFailure(message) : blockedStream(message);
+      return;
     }
 
     if (decision.action === 'degrade' && decision.targetModel) {
       if (llm === undefined || typeof llm.stream !== 'function') {
         // Without the LLM service this cannot be retried at all; make the
         // failure terminal rather than a finish that always-mode would retry.
-        return blockedFailure(`Token Gateway: degrade requested but no LLM service is available (${decision.reason}).`);
+        yield* blockedFailure(`Token Gateway: degrade requested but no LLM service is available (${decision.reason}).`);
+        return;
       }
       const copy = { ...options, model: decision.targetModel };
       rewritten.add(copy);
       log.warn(`degrading ${options.provider}/${options.model} -> ${decision.targetModel}: ${decision.reason}`);
-      return llm.stream(copy);
+      yield* llm.stream(copy);
+      return;
     }
 
     if (decision.action === 'warn') warnOnce(decision, at);
 
-    return meteredStream(next(), (usage) => recordUsage(options, usage, sessionId, at));
+    yield* meteredStream(next(), (usage) => recordUsage(options, usage, sessionId, at, taskId));
   }
 
   /**
@@ -300,31 +397,23 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
    * Status snapshot for the command, HTTP API and tests.
    * @param {string} [sessionId]
    * @param {number} [at]
+   * @param {string|null} [taskId] Schedule task owning that Session, if any
    */
-  function snapshot(sessionId = state.lastSessionId ?? '__global__', at = now()) {
+  function snapshot(sessionId = state.lastSessionId ?? '__global__', at = now(), taskId = null) {
     const totals = ledger.totals(sessionId, at);
     const tokenTotals = ledger.tokenTotals(sessionId, at);
     const overrides = ledger.getOverrides(sessionId, at);
     const tokenOverrides = ledger.getTokenOverrides(sessionId, at);
-    const decision = evaluateBudget({
-      totals,
-      tokenTotals,
-      budgets: config.budgets,
-      tokenBudgets: config.tokenBudgets,
-      warnRatio: config.warnRatio,
-      overLimit: config.overLimit,
-      degradeAt: config.degradeAt,
-      degradation: config.degradation,
-      model: '',
-      overrides,
-      tokenOverrides,
-    });
+    // Same decision path as admission, so a task cap also explains the action
+    // shown by `/gateway status`.
+    const decision = decide({ model: '' }, sessionId, at, taskId);
     return {
       generatedAt: new Date(at).toISOString(),
       sessionId: ledger.rootOf(sessionId),
       currency: config.currency,
       budgets: config.budgets,
       tokenBudgets: config.tokenBudgets,
+      taskBudgets: config.taskBudgets,
       warnRatio: config.warnRatio,
       overLimit: config.overLimit,
       totals,
@@ -342,6 +431,12 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
       scope: decision.scope,
       metric: decision.metric,
       reason: decision.reason,
+      // Present only when the queried Session belongs to a Schedule task; the
+      // task list is always included so `/gateway` can show every capped task.
+      task: taskId === null
+        ? null
+        : { id: taskId, totals: ledger.taskTotals(taskId, at), budgets: config.taskBudgets },
+      tasks: ledger.taskBreakdown(at),
       models: ledger.modelBreakdown(),
     };
   }
@@ -392,8 +487,8 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
       }
 
       if (req.method === 'GET' && (route === '/' || route === '/v1/status')) {
-        const sessionId = url.searchParams.get('session') ?? undefined;
-        sendJson(res, 200, { ok: true, data: snapshot(sessionId ?? undefined) });
+        const sessionId = url.searchParams.get('session') ?? state.lastSessionId ?? '__global__';
+        sendJson(res, 200, { ok: true, data: snapshot(sessionId, now(), await taskIdOf(sessionId)) });
         return;
       }
 
@@ -417,12 +512,15 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
       // Token-first view for the panel: status + hourly series in one reply, so
       // a single poll paints the whole card.
       if (req.method === 'GET' && route === '/v1/stats') {
-        const sessionId = url.searchParams.get('session') ?? undefined;
+        const sessionId = url.searchParams.get('session') ?? state.lastSessionId ?? '__global__';
         const at = now();
         const hours = Number.parseInt(url.searchParams.get('hours') ?? '24', 10);
         sendJson(res, 200, {
           ok: true,
-          data: { ...snapshot(sessionId ?? undefined, at), series: ledger.series({ at, hours: Number.isFinite(hours) ? hours : 24 }) },
+          data: {
+            ...snapshot(sessionId, at, await taskIdOf(sessionId)),
+            series: ledger.series({ at, hours: Number.isFinite(hours) ? hours : 24 }),
+          },
         });
         return;
       }
@@ -488,13 +586,18 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
     const words = String(invocation?.rawInput ?? '').trim().split(/\s+/).filter(Boolean);
     const sub = words[0] ?? 'status';
     const at = now();
+    const taskId = peekTaskId(sessionId);
 
     if (sub === 'status' || sub === '') {
-      return { kind: 'success', text: formatStatus(snapshot(sessionId, at)) };
+      return { kind: 'success', text: formatStatus(snapshot(sessionId, at, taskId)) };
     }
 
     if (sub === 'usage') {
-      return { kind: 'success', text: formatUsage(snapshot(sessionId, at)) };
+      return { kind: 'success', text: formatUsage(snapshot(sessionId, at, taskId)) };
+    }
+
+    if (sub === 'tasks') {
+      return { kind: 'success', text: formatTasks(snapshot(sessionId, at, taskId)) };
     }
 
     if (sub === 'unblock') {
@@ -514,7 +617,7 @@ export function createGateway({ config, ledger, llm, logger, now = () => Date.no
     }
 
     if (sub === 'help') {
-      return { kind: 'success', text: 'Token Gateway commands: /gateway [status] | usage | unblock <session|daily|monthly> | help' };
+      return { kind: 'success', text: 'Token Gateway commands: /gateway [status] | usage | tasks | unblock <session|daily|monthly> | help' };
     }
 
     return { kind: 'error', text: `unknown subcommand "${sub}". Try /gateway help.` };
@@ -547,12 +650,41 @@ export function formatStatus(snapshot) {
     const tokens = tokenLine(label, scope, snapshot);
     if (tokens !== null) lines.push(tokens);
   }
+  const task = taskLine(snapshot);
+  if (task !== null) lines.push(task);
   const cache = snapshot.cache;
   if (cache?.cacheHitRate !== null && cache?.cacheHitRate !== undefined) {
     lines.push(`cache hit ${Math.round(cache.cacheHitRate * 100)}% of ${formatTokenCount(cache.promptTokens)} prompt tokens today`);
   }
   lines.push(`warn at ${Math.round(snapshot.warnRatio * 100)}% · ${snapshot.reason}`);
   return lines.join('\n');
+}
+
+/**
+ * One line for the Schedule task that owns this Session, or null.
+ * Task caps have no `/gateway unblock` escape, so the line states the reset
+ * instead of offering a lift.
+ */
+function taskLine(snapshot) {
+  const task = snapshot.task;
+  if (task === null || task === undefined) return null;
+  const cap = task.budgets?.daily;
+  const spent = formatMoney(task.totals.daily, snapshot.currency);
+  if (typeof cap !== 'number') return `${'task'.padEnd(11)} ${spent}  (no task cap) · ${task.id}`;
+  const ratio = cap > 0 ? task.totals.daily / cap : 0;
+  return `${'task'.padEnd(11)} ${spent} / ${formatMoney(cap, snapshot.currency)}  (${Math.round(ratio * 100)}%) · ${task.id}`;
+}
+
+/** Human-readable `/gateway tasks`: every task that metered a call this day. */
+export function formatTasks(snapshot) {
+  const cap = snapshot.taskBudgets?.daily;
+  const capText = typeof cap === 'number' ? formatMoney(cap, snapshot.currency) : 'none';
+  const header = `Token Gateway tasks · daily cap ${capText} per task`;
+  const rows = (snapshot.tasks ?? []).map((task) => {
+    const spent = formatMoney(task.daily, snapshot.currency);
+    return `  ${task.taskId.padEnd(40)} ${spent.padStart(10)}${typeof cap === 'number' ? ` / ${capText}` : ''}  ${String(task.calls).padStart(4)} calls`;
+  });
+  return [header, rows.length === 0 ? '  (no metered task calls yet)' : 'by task:', ...rows].join('\n');
 }
 
 /** Human-readable `/gateway usage`. */

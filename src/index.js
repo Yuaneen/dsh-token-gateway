@@ -21,6 +21,37 @@ export const name = 'token-gateway';
 /** The gateway is meaningless without the LLM seam. */
 export const inject = ['llm'];
 
+/**
+ * Session -> Schedule task id, read from the optional Schedule service.
+ *
+ * Only a destination the task pins to one Session is mapped (`session` and
+ * `new_once`). `involvedSessionIds` is deliberately ignored: it also lists the
+ * Session that created the task, which would charge ordinary conversations to
+ * an automation. A `new` target creates a fresh Session per delivery and only
+ * exposes it once the delivery is recorded, so its first run cannot be capped.
+ *
+ * @param {object} ctx plugin context
+ * @returns {(() => Promise<Map<string, string>>) | undefined}
+ */
+function createTaskResolver(ctx) {
+  return async () => {
+    // Resolved on every read: the Schedule row may mount after this one.
+    const schedule = ctx.get('schedule');
+    const tasks = new Map();
+    if (schedule === undefined || typeof schedule.catalog !== 'function') return tasks;
+    for (const task of await schedule.catalog()) {
+      const id = String(task.id);
+      if (task.target?.kind === 'new') {
+        const session = task.pendingDelivery?.targetSessionId ?? task.lastDelivery?.targetSessionId;
+        if (session !== undefined) tasks.set(String(session), id);
+      } else if (task.target?.sessionId !== undefined) {
+        tasks.set(String(task.target.sessionId), id);
+      }
+    }
+    return tasks;
+  };
+}
+
 function registerCommand(scope, runtime, gateway) {
   scope.effect(
     () =>
@@ -80,6 +111,7 @@ export async function apply(ctx, input) {
     llm: ctx.llm,
     logger,
     persist: store ?? undefined,
+    resolveTasks: createTaskResolver(ctx),
   });
 
   // Fallback attribution for auxiliary calls (title, compaction) that omit sessionId.

@@ -23,6 +23,18 @@ const DEFAULT_CONFIG = Object.freeze({
    */
   tokenBudgets: { session: null, daily: null, monthly: null },
 
+  /**
+   * Caps for one Schedule task, in USD, on top of the global `budgets`.
+   *
+   * A task bucket is only charged by calls whose Session the Schedule service
+   * pins to a task, so an automation can be capped without throttling ordinary
+   * conversations. A call from such a Session must pass BOTH its task bucket
+   * and every global scope. `session` is absent on purpose: a task bucket is
+   * already per conversation, and its Session is reused or recreated by the
+   * Schedule service rather than by the person. null = no per-task cap.
+   */
+  taskBudgets: { daily: null, monthly: null },
+
   /** Fraction of a cap that raises the first warning. */
   warnRatio: 0.8,
 
@@ -189,6 +201,16 @@ export function resolveConfig(input = {}) {
     }
     if (config.tokenBudgets[scope] !== null && !Number.isInteger(config.tokenBudgets[scope])) {
       throw new TypeError(`dsh-token-gateway: tokenBudgets.${scope} must be a whole number of tokens`);
+    }
+  }
+
+  if (!isPlainObject(config.taskBudgets)) {
+    throw new TypeError('dsh-token-gateway: taskBudgets must be an object');
+  }
+  for (const scope of ['daily', 'monthly']) {
+    assertNumber(config.taskBudgets[scope], `taskBudgets.${scope}`, { allowNull: true });
+    if (config.taskBudgets[scope] === 0) {
+      throw new TypeError(`dsh-token-gateway: taskBudgets.${scope} must be positive or null (0 is not a cap)`);
     }
   }
 

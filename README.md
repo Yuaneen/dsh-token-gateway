@@ -142,6 +142,24 @@ degradation:
 
 跨 provider 的上下文窗口、工具 schema、视觉能力都可能不同，本版不做。
 
+### 按任务限额
+
+每天跑的定时任务（Schedule）是固定成本，你自己的对话不是。`taskBudgets` 给**每个定时任务**单独一档上限，和全局 `budgets` 同时生效：任务会话的调用必须同时通过任务桶和全部全局 scope，所以既能单独约束任务，也能留一道全局兜底。
+
+```yaml
+budgets:
+  session: 2
+  daily: null          # 对话不设日上限
+  monthly: 100
+taskBudgets:
+  daily: 0.0694444444  # 每个任务每天 0.5 CNY（记账仍是 USD）
+  monthly: null
+```
+
+归属来自 Schedule 服务，只认「会话被任务钉住」的映射：`session` 和 `new_once` 目标的任务，投递落到固定的那个会话，就算这个任务。任务记录里的 `involvedSessionIds` 不参与判断——它同时包含创建任务的会话，按它算会把你自己的对话记到自动化头上。`new` 目标每次投递新建会话，要等投递落账后才知道会话 id，所以它的第一次运行还计入不了任务桶。
+
+任务桶不提供 `/gateway unblock`：它跟着自己的计费日/月重置，而不是被人为抬水位线。`/gateway tasks` 列出当前每个任务花了多少。
+
 ---
 
 ## 控制面
@@ -151,6 +169,7 @@ degradation:
 ```text
 /gateway                 会话、今日、本月花费和当前策略
 /gateway usage           token 分项和按模型归属（Top 10）
+/gateway tasks           每个定时任务今天的花费
 /gateway unblock session 解除当前水位线之前的 session block
 /gateway help
 ```
