@@ -72,6 +72,15 @@ export class Ledger {
     this.days = new Map();
     /** @type {Map<string, ReturnType<typeof emptyBucket>>} */
     this.months = new Map();
+    /**
+     * Per-Schedule-task buckets, keyed `${taskId}\n${period}`. A task keeps its
+     * own billing day and month so its cap can reset independently of the
+     * global one, and so two tasks never share headroom.
+     * @type {Map<string, ReturnType<typeof emptyBucket>>}
+     */
+    this.taskDays = new Map();
+    /** @type {Map<string, ReturnType<typeof emptyBucket>>} */
+    this.taskMonths = new Map();
     /** @type {Map<string, ReturnType<typeof emptyBucket>>} hour keys, for the series */
     this.hours = new Map();
     /** @type {Map<string, ReturnType<typeof emptyBucket>>} */
@@ -118,14 +127,17 @@ export class Ledger {
 
   /**
    * Record one metered model call.
-   * @param {{sessionId: string, provider: string, model: string, usage: object, costUsd: number, at: number}} entry
+   * @param {{sessionId: string, provider: string, model: string, usage: object, costUsd: number, at: number, taskId?: string|null}} entry
+   *   `taskId` is the Schedule task that owns the Session, when the host could
+   *   resolve one; it charges the task's bucket as well as the global ones.
    */
-  record({ sessionId, provider, model, usage, costUsd, at }) {
+  record({ sessionId, provider, model, usage, costUsd, at, taskId }) {
     const session = this.rootOf(String(sessionId || '__global__'));
     const day = dayKey(at, this.timeZone);
     const month = monthKey(at, this.timeZone);
     const hour = hourKey(at, this.timeZone);
     const modelKey = `${provider}/${model}`;
+    const task = typeof taskId === 'string' && taskId !== '' ? taskId : null;
 
     /** @type {Array<[Map<string, ReturnType<typeof emptyBucket>>, string]>} */
     const targets = [
@@ -141,10 +153,29 @@ export class Ledger {
       map.set(key, bucket);
     }
 
+    if (task !== null) {
+      /** @type {Array<[Map<string, ReturnType<typeof emptyBucket>>, string]>} */
+      const taskTargets = [
+        [this.taskDays, `${task}\n${day}`],
+        [this.taskMonths, `${task}\n${month}`],
+      ];
+      for (const [map, key] of taskTargets) {
+        const bucket = map.get(key) ?? emptyBucket();
+        addUsage(bucket, usage, costUsd);
+        map.set(key, bucket);
+      }
+    }
+
     // Keep the day map bounded; monthly totals are cheap and stay.
     if (this.days.size > 400) {
       const oldest = [...this.days.keys()].sort()[0];
       this.days.delete(oldest);
+    }
+    // Same bound for task days: oldest billing days first, across all tasks.
+    if (this.taskDays.size > 400) {
+      for (const key of [...this.taskDays.keys()].sort().slice(0, this.taskDays.size - 400)) {
+        this.taskDays.delete(key);
+      }
     }
     // Hour keys sort inside one zone, so the oldest few are the ones to drop.
     if (this.hours.size > HOUR_RETENTION) {
@@ -171,6 +202,50 @@ export class Ledger {
   /** Spend for one scope only (used by `/gateway unblock`). */
   spentFor(scope, sessionId, at) {
     return this.totals(sessionId, at)[scope] ?? 0;
+  }
+
+  /**
+   * One task's current billing day and month, in USD.
+   * An unknown task is 0/0, so a resolver that names a task before its first
+   * metered call cannot invent spend.
+   * @param {string|null|undefined} taskId
+   * @param {number} at
+   * @returns {{daily: number, monthly: number}}
+   */
+  taskTotals(taskId, at) {
+    if (typeof taskId !== 'string' || taskId === '') return { daily: 0, monthly: 0 };
+    return {
+      daily: this.taskDays.get(`${taskId}\n${dayKey(at, this.timeZone)}`)?.spentUsd ?? 0,
+      monthly: this.taskMonths.get(`${taskId}\n${monthKey(at, this.timeZone)}`)?.spentUsd ?? 0,
+    };
+  }
+
+  /**
+   * Every task that has metered at least one call in the current day or month,
+   * highest current-day spend first. Powers the `/gateway` task line.
+   * @param {number} [at]
+   */
+  taskBreakdown(at = Date.now()) {
+    const day = dayKey(at, this.timeZone);
+    const month = monthKey(at, this.timeZone);
+    const ids = new Set();
+    for (const key of [...this.taskDays.keys(), ...this.taskMonths.keys()]) {
+      const split = key.indexOf('\n');
+      if (split > 0) ids.add(key.slice(0, split));
+    }
+    return [...ids]
+      .map((taskId) => {
+        const today = this.taskDays.get(`${taskId}\n${day}`);
+        const thisMonth = this.taskMonths.get(`${taskId}\n${month}`);
+        return {
+          taskId,
+          daily: today?.spentUsd ?? 0,
+          monthly: thisMonth?.spentUsd ?? 0,
+          calls: today?.calls ?? 0,
+          totalTokens: today === undefined ? 0 : tokensOf(today),
+        };
+      })
+      .sort((a, b) => b.daily - a.daily || a.taskId.localeCompare(b.taskId));
   }
 
   /**
@@ -313,11 +388,13 @@ export class Ledger {
   serialize() {
     const dump = (map) => Object.fromEntries([...map.entries()].map(([key, value]) => [key, { ...value }]));
     return {
-      version: 3,
+      version: 4,
       timeZone: this.timeZone,
       sessions: dump(this.sessions),
       days: dump(this.days),
       months: dump(this.months),
+      taskDays: dump(this.taskDays),
+      taskMonths: dump(this.taskMonths),
       hours: dump(this.hours),
       models: dump(this.models),
       overrides: Object.fromEntries(this.overrides),
@@ -344,6 +421,8 @@ export class Ledger {
     load(this.sessions, state.sessions);
     load(this.days, state.days);
     load(this.months, state.months);
+    load(this.taskDays, state.taskDays);
+    load(this.taskMonths, state.taskMonths);
     load(this.hours, state.hours);
     load(this.models, state.models);
     const loadOverrides = (map, source) => {

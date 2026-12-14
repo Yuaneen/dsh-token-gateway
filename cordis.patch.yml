@@ -23,6 +23,14 @@
           daily: null
           monthly: null
 
+        # Caps per Schedule task, in USD, on top of `budgets`. A call from a
+        # Session the Schedule service pins to a task must pass both the task
+        # bucket and every global scope, so an automation can be capped without
+        # throttling ordinary conversations. null = no per-task cap.
+        taskBudgets:
+          daily: null
+          monthly: null
+
         # alert  = notify only
         # block  = refuse new model calls until /gateway unblock <scope>
         # degrade = re-dispatch to the cheaper model in `degradation`
